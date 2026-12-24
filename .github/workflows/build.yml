@@ -1,0 +1,158 @@
+name: Build APK
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '8.7' }
+      - name: Create project
+        run: |
+          mkdir -p app/src/main/java/ir/voicetotext app/src/main/assets
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+          echo "android.useAndroidX=true" > gradle.properties
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+            namespace 'ir.voicetotext'
+            compileSdk 34
+            defaultConfig { applicationId 'ir.voicetotext.app'; minSdk 24; targetSdk 34; versionCode 1; versionName '1.0' }
+            compileOptions { encoding 'UTF-8' }
+          }
+          dependencies {
+            implementation 'net.java.dev.jna:jna:5.13.0@aar'
+            implementation 'com.alphacephei:vosk-android:0.3.47@aar'
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+            <application android:label="Voice to text" android:theme="@android:style/Theme.DeviceDefault.Light.NoActionBar">
+              <activity android:name=".MainActivity" android:exported="true">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+            </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/ir/voicetotext/MainActivity.java <<'EOF'
+          package ir.voicetotext;
+          import android.Manifest;
+          import android.app.Activity;
+          import android.content.*;
+          import android.content.pm.PackageManager;
+          import android.os.Bundle;
+          import android.view.View;
+          import android.widget.*;
+          import org.json.JSONObject;
+          import org.vosk.*;
+          import org.vosk.android.*;
+
+          public class MainActivity extends Activity implements RecognitionListener {
+            private Model model;
+            private SpeechService speech;
+            private EditText text;
+            private TextView live;
+            private Button mic;
+
+            @Override protected void onCreate(Bundle b) {
+              super.onCreate(b);
+              LinearLayout root = new LinearLayout(this);
+              root.setOrientation(LinearLayout.VERTICAL);
+              root.setPadding(32, 64, 32, 64);
+              root.setFitsSystemWindows(true);
+              text = new EditText(this);
+              text.setHint("متن اینجا نوشته می‌شه");
+              text.setGravity(android.view.Gravity.TOP);
+              root.addView(text, new LinearLayout.LayoutParams(-1, 0, 1));
+              live = new TextView(this);
+              root.addView(live);
+              mic = button(root, "در حال آماده‌سازی…", v -> toggle());
+              mic.setEnabled(false);
+              button(root, "کپی", v -> {
+                ((ClipboardManager) getSystemService(CLIPBOARD_SERVICE))
+                  .setPrimaryClip(ClipData.newPlainText("text", text.getText()));
+              });
+              button(root, "اشتراک‌گذاری", v -> {
+                Intent i = new Intent(Intent.ACTION_SEND).setType("text/plain")
+                  .putExtra(Intent.EXTRA_TEXT, text.getText().toString());
+                startActivity(Intent.createChooser(i, "اشتراک‌گذاری"));
+              });
+              button(root, "پاک کردن", v -> text.setText(""));
+              setContentView(root);
+              StorageService.unpack(this, "model-fa", "model",
+                m -> { model = m; mic.setText("شروع ضبط"); mic.setEnabled(true); },
+                e -> live.setText("خطا در مدل: " + e.getMessage()));
+            }
+
+            private Button button(LinearLayout root, String label, View.OnClickListener l) {
+              Button btn = new Button(this);
+              btn.setText(label);
+              btn.setOnClickListener(l);
+              root.addView(btn);
+              return btn;
+            }
+
+            private void toggle() {
+              if (speech != null) { stop(); return; }
+              if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, 1);
+                return;
+              }
+              try {
+                speech = new SpeechService(new Recognizer(model, 16000.0f), 16000.0f);
+                speech.startListening(this);
+                mic.setText("توقف");
+              } catch (Exception e) { live.setText("خطا: " + e.getMessage()); }
+            }
+
+            private void stop() {
+              if (speech == null) return;
+              speech.stop();
+              speech.shutdown();
+              speech = null;
+              mic.setText("شروع ضبط");
+            }
+
+            private void add(String json) {
+              String s = new JSONObjectSafe(json).get("text");
+              if (!s.isEmpty()) text.append(s + " ");
+              live.setText("");
+            }
+
+            private static class JSONObjectSafe {
+              private final String raw;
+              JSONObjectSafe(String r) { raw = r; }
+              String get(String key) {
+                try { return new JSONObject(raw).optString(key); } catch (Exception e) { return ""; }
+              }
+            }
+
+            @Override public void onPartialResult(String h) { live.setText(new JSONObjectSafe(h).get("partial")); }
+            @Override public void onResult(String h) { add(h); }
+            @Override public void onFinalResult(String h) { add(h); }
+            @Override public void onError(Exception e) { live.setText("خطا: " + e.getMessage()); stop(); }
+            @Override public void onTimeout() { stop(); }
+            @Override protected void onPause() { super.onPause(); stop(); }
+          }
+          EOF
+      - name: Download Persian model
+        run: |
+          curl -fL -o model.zip https://huggingface.co/rhasspy/vosk-models/resolve/main/fa/vosk-model-small-fa-0.5.zip
+          unzip -q model.zip -d m
+          mv m/*/ app/src/main/assets/model-fa
+          date +%s > app/src/main/assets/model-fa/uuid
+      - run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VoiceToText
+          path: app/build/outputs/apk/debug/app-debug.apk
+          
